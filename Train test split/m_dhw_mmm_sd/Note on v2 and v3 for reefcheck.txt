@@ -1,0 +1,6 @@
+v2:
+Instead of dhw_results = seq(1, 15, by = 0.1), v2 was run with dhw_results = seq(1, 15, by = 0.01)
+
+v3:
+split_v3 is the case where you don't split by location, but allow everything to be taken together, as in hughes et al. (2018) analysis
+

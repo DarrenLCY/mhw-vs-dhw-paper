@@ -12,21 +12,19 @@ rm(list = ls())
 library(dplyr) # For basic data manipulation
 library(ggplot2) # For visualising data
 library(heatwaveR) # For detecting MHWs
-# library(tidync) # For easily dealing with NetCDF data
 library(gridExtra)
 library(grid)
-# library(maps)
-# library(lubridate)
 library(ncdf4)
+library(RSQLite)
 
 # Hughes data
-filename <- "C:/Users/dlcyli/OneDrive/Development of project and thesis/Approach of DeCarlo (2020) to determine MHW baselines/bleaching_Hughes_2018_corrected.txt"
+filename <- "C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis/GitHub/bleaching_Hughes_2018_corrected.txt"
 bleach_data = read.table(filename, sep = "\t", header = TRUE)
 colnames(bleach_data)[1] = "Latitude_Degrees"
 colnames(bleach_data)[2] = "Longitude_Degrees"
 
 # ReefCheck data
-setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Hunt for other coral mortality or bleaching data")
+setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis/GitHub/")
 filename2 <- "Global_Coral_Bleaching_Database_SQLite_11_24_21.db"
 # dbDriver deprecated
 sqlite.driver <- RSQLite::SQLite()
@@ -62,7 +60,7 @@ Sample_Event_tbl_filtered3 = Sample_Event_tbl_filtered3[which(!is.na(Sample_Even
 all_bleach_data = bleach_data[,c(1,2)]
 all_bleach_data = rbind(all_bleach_data, Site_Info_tbl_filtered2[,c(3,4)])
 
-setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis")
+setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis/GitHub/")
 max_month_MMM <- nc_open("max_month_MMM_global_1x1.nc")
 lat = ncvar_get(max_month_MMM, varid = "lat")
 lon = ncvar_get(max_month_MMM, varid = "lon")
@@ -237,7 +235,7 @@ max_month_MMM_df$max_month[which(max_month_MMM_df$mmm == "NaN")] = NA
 map_max_month(max_month_MMM_df)
 
 # save
-setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis")
+setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis/GitHub/")
 ggsave(filename="FigS1.pdf", height=4, width=10, 
        plot=map_max_month(max_month_MMM_df))
 

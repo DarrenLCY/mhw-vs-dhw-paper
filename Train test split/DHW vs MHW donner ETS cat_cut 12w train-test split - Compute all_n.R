@@ -1,0 +1,307 @@
+rm(list = ls())
+
+setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis")
+
+library(RSQLite)
+library(geosphere)
+library(heatwaveR)
+library(ncdf4)
+library(verification)
+library(dplyr)
+library(ggplot2)
+library(caTools)
+library(abind)
+library(doParallel)
+library(foreach)
+
+# Make this example reproducible for the train-test split
+set.seed(99)
+
+filename <- "BleachingdatabaseV1.0.csv"
+
+bleach_data = read.csv(filename)
+
+# OISST data from UCAR
+OISST_nc = nc_open("oisst_of_bleach_data_donner.nc")
+oisst_lat = ncvar_get(OISST_nc, "matched_lat")
+oisst_lon = ncvar_get(OISST_nc, "matched_lon")
+sst = ncvar_get(OISST_nc, "sst")
+# time is wrongly saved. Let's get it back
+start_date <- as.Date("1982-01-01")
+end_date <- as.Date("2012-12-31")
+oisst_dates <- seq(from = start_date, to = end_date, by = "days")
+all_coords = data.frame(oisst_lon, oisst_lat)
+colnames(all_coords)[1] = "lon"
+colnames(all_coords)[2] = "lat"
+unique_coordinates = unique(all_coords[c("lon","lat")])
+
+sst_df = as.data.frame(sst)
+sst_df = t(sst_df)
+which(is.na(sst_df[,1])) # 6 records have NA values
+
+################
+### Analysis ###
+################
+
+# filter only available bleaching data
+bleach_data = bleach_data[which(bleach_data$SEVERITY_CODE != -1),]
+
+# remove data without month record 
+length(which(is.na(bleach_data$MONTH)))
+bleach_data = bleach_data[which(!is.na(bleach_data$MONTH)),]
+
+# create new column of index of closest OISST grid point to the coordinates in bleach_data
+bleach_data$closest_coord_index = NA
+
+# new loop
+for (i in 1:length(bleach_data$COUNTRY)) {
+  # what is the index in unique_coordinates?
+  chosen_index = which(unique_coordinates$lon == all_coords$lon[i] & unique_coordinates$lat == all_coords$lat[i])
+  bleach_data$closest_coord_index[i] = chosen_index
+}
+
+# check
+max(bleach_data$closest_coord_index)
+min(bleach_data$closest_coord_index)
+
+# years from 1980 to 2011... (Hughes' data - 1982 to 2016)
+min(bleach_data$YEAR)
+max(bleach_data$YEAR)
+
+# As the previous analyses, we'll define our year from 1 June of one year to 31 May of next. UPDATE: no need to define years, since we have the exact date of survey...
+
+### get max month and MMM of each unique OISST coordinate
+unique_coordinates$max_month = NA
+unique_coordinates$MMM = NA
+
+for (i in 1:length(unique_coordinates$lon)) {
+  # what is the index in all_coords?
+  chosen_index = which(all_coords$lon == unique_coordinates$lon[i] &  all_coords$lat == unique_coordinates$lat[i])[1]
+  
+  # double sst[time,donner_index]
+  sst_of_interest = sst[,chosen_index]
+  sst_of_interest = data.frame(sst = sst_of_interest, 
+                               time = oisst_dates)
+  
+  # filter ts between 1985 and 2012 (this is from the original MMM definition)
+  start <- as.Date("1985/1/1")
+  end <- as.Date("2012/12/31")
+  sst_of_interest <- sst_of_interest[!(sst_of_interest$time > end | sst_of_interest$time < start), ]
+  
+  if (sst_of_interest$sst[1] == "NaN") {
+    unique_coordinates$MMM[i] = NA
+    unique_coordinates$max_month[i] = NA
+  } else {
+    # Calculate mean temperature for each month in each year
+    monthly_data <- aggregate(sst ~ format(time, format = "%Y-%m"), data = sst_of_interest, mean)
+    colnames(monthly_data)[1] = "time"
+    monthly_data$Year <- as.integer(substr(monthly_data$time, 1, 4))
+    monthly_data$Month <- as.integer(substr(monthly_data$time, 6, 7))
+    
+    # Perform linear regression
+    final_clim <- numeric(0)
+    for (j in 1:12) {
+      monthly_means_filtered <- subset(monthly_data, Month == j)
+      lm_result <- lm(sst ~ Year, data = monthly_means_filtered)
+      predicted_mean_temp <- coef(lm_result)[1] + coef(lm_result)[2] * 1988.286
+      final_clim <- c(final_clim, predicted_mean_temp)
+    }
+    
+    unique_coordinates$MMM[i] = max(final_clim)
+    unique_coordinates$max_month[i] = which.max(final_clim)
+  }
+}
+
+# now we can compute MHW/DHW at the max month prior to the survey
+bleach_data$max_month = NA
+bleach_data$MMM = NA
+bleach_data$hw_date = NA
+for (i in 1:length(bleach_data$COUNTRY)) {
+  bleach_data$max_month[i] = unique_coordinates$max_month[bleach_data$closest_coord_index[i]]
+  bleach_data$MMM[i] = unique_coordinates$MMM[bleach_data$closest_coord_index[i]]
+  if (is.na(bleach_data$max_month[i])) {
+    bleach_data$hw_date[i] = NA
+  } else {
+    # LET'S take the centre of the month cos we don't have day of survey unlike ReefCheck
+    bleaching_date = as.POSIXct(paste0(bleach_data$YEAR[i], "-",
+                                       bleach_data$MONTH[i], "-",
+                                       15), format="%Y-%m-%d", tz="UTC")
+    # let's define the hw_date 2 months into the 3 month-window
+    # plus 1 month, because beginning of next month after centred month
+    tentative_hw_date = as.POSIXct(paste0(bleach_data$YEAR[i], "-",
+                                          bleach_data$max_month[i], "-1"), format="%Y-%m-%d", tz="UTC") + 60*60*24*31
+    # if the tentative hw date occurs after the bleaching survey, then we subtract one year so that the hw date
+    # always occurs before the bleaching survey
+    if (tentative_hw_date < bleaching_date) {
+      bleach_data$hw_date[i] = as.character(as.POSIXct(paste0(bleach_data$YEAR[i], "-",
+                                                              bleach_data$max_month[i], "-15"), format="%Y-%m-%d", tz="UTC"))
+    } else {
+      bleach_data$hw_date[i] = as.character(as.POSIXct(paste0((bleach_data$YEAR[i]-1), "-",
+                                                              bleach_data$max_month[i], "-15"), format="%Y-%m-%d", tz="UTC"))
+    }
+  }
+}
+
+# bleach_data will be the main table of analyses
+# cum_mhw and cum_dhw as columns
+
+bleach_data$cum_mhw = NA
+bleach_data$cum_dhw = NA
+
+unq_coords_indices = unique(bleach_data$closest_coord_index)
+length(unq_coords_indices)
+
+# Number of split iterations
+n_split_iterations <- 100
+
+#### test different MHW categories and DHW cutoffs
+mhw_categories <- seq(from = 0, to = 2, by = 0.1)
+dhw_cutoffs <- seq(from = 0, to = 2, by = 0.1)
+
+# Create the 3D array of results for 100 iterations
+# 1st dim: dhw_threshold, ets, ets_se, acc, bias, pod, far, pofd, mhw_or_dhw, cat_cut
+# length of 2nd dim obtained from original length of all_results df (DHW vs MHW donner ETS cat_cut 12w.R)
+all_split_results <- array(NA, dim = c(10, 62062, 0))
+dim(all_split_results)
+
+# Create df to store train and test data indices
+# row: each split
+# column: 1:784 coordinates in the dataset
+train_test_data = matrix(nrow = 0, ncol = 784)
+
+# Create vector to store n for each split
+n_all = vector()
+
+# need to keep an index for reference to get the sst after splitting
+unique_coordinates$index = 1:length(unique_coordinates$lon)
+
+for (g in 1:n_split_iterations) {
+  # Perform the split
+  sample <- sample.split(unique_coordinates$index, SplitRatio = 0.8)
+  train <- subset(unique_coordinates, sample == TRUE)
+  trained_indices = train$index
+  test <- subset(unique_coordinates, sample == FALSE) 
+  
+  for (h in 1:1) {
+    chosen_cat = mhw_categories[h]
+    chosen_cutoff = dhw_cutoffs[h]
+    
+    bleach_data2 = bleach_data[0,]
+    
+    # takes a long time to run (NEW loop)
+    for (i in 1:length(train$lon)) {
+      index_of_interest = train$index[i]
+      
+      temp_data = bleach_data
+      temp_data = temp_data[which(temp_data$closest_coord_index == index_of_interest),]
+      mmm_of_interest = temp_data$MMM[1]
+      
+      # cum_mhw computation 
+      OISST_of_interest = data.frame(t = oisst_dates,
+                                     temp = sst[,which(all_coords$lon == unique_coordinates$lon[index_of_interest] &
+                                                         all_coords$lat == unique_coordinates$lat[index_of_interest])[1]])
+      
+      # OISST data from NCI has locations with NA values
+      if (all(is.na(OISST_of_interest$temp))) {
+        bleach_data2 = rbind(bleach_data2, temp_data)
+      } else {
+        ts = ts2clm(OISST_of_interest, climatologyPeriod = c("1983-01-01", "2012-12-31"))
+        
+        for (j in 1:length(temp_data$COUNTRY)) {
+          # 12*7 = 84. 
+          events_of_interest <- ts[ts$t >= (as.Date(paste0(temp_data$hw_date[j], 
+                                                           tz = "GMT", format = "%Y-%m-%d")) - 42) & 
+                                     ts$t <= (as.Date(paste0(temp_data$hw_date[j], 
+                                                             tz = "GMT", format = "%Y-%m-%d")) + 42), ]
+          events_of_interest$cat1 = events_of_interest$thresh - events_of_interest$seas
+          events_of_interest$cat_of_interest = events_of_interest$seas + chosen_cat*events_of_interest$cat1
+          events_of_interest$hs = events_of_interest$temp - events_of_interest$cat_of_interest
+          hs_greater_than_zero = events_of_interest[which(events_of_interest$hs > 0),]
+          hs_greater_than_zero$temp_less_seas = hs_greater_than_zero$temp - hs_greater_than_zero$seas
+          if (length(hs_greater_than_zero$temp) > 0) {
+            temp_data$cum_mhw[j] = sum(hs_greater_than_zero$temp_less_seas)
+          } else {
+            temp_data$cum_mhw[j] = 0
+          }
+          
+          # cum_dhw computation 
+          OISST_of_interest2 <- 
+            OISST_of_interest[OISST_of_interest$t >= (as.Date(paste0(temp_data$hw_date[j], 
+                                                                     tz = "GMT", format = "%Y-%m-%d")) - 42) &
+                                OISST_of_interest$t <= (as.Date(paste0(temp_data$hw_date[j], 
+                                                                       tz = "GMT", format = "%Y-%m-%d")) + 42), ]
+          OISST_of_interest2$diff = OISST_of_interest2$temp - mmm_of_interest
+          OISST_of_interest3 = OISST_of_interest2[which(OISST_of_interest2$diff >= chosen_cutoff),] # 1 deg above MMM cutoff
+          temp_data$cum_dhw[j] = sum(OISST_of_interest3$diff)/7 # divide by 7 to make it DHW
+        }
+        bleach_data2 = rbind(bleach_data2, temp_data)
+      }
+    } 
+    
+    # remove NAs
+    bleach_data2 = bleach_data2[which(!is.na(bleach_data2$MMM)),]
+    
+    # let's cluster in different years to see the effect of El Nino
+    # as in previous analysis, year starts on 1 June till 31 May of next year
+    bleach_data2$year_reclassified = NA
+    for (i in 1:length(bleach_data2$year_reclassified)) {
+      if (as.integer(substr(bleach_data2$hw_date[i], 6, 7)) < 6) {
+        bleach_data2$year_reclassified[i] = as.integer(substr(bleach_data2$hw_date[i], 1, 4)) - 1
+      } else {
+        bleach_data2$year_reclassified[i] = as.integer(substr(bleach_data2$hw_date[i], 1, 4))
+      }
+    }
+    
+    all_yrs = unique(bleach_data2$year_reclassified)
+    
+    # filtering ENSO vs non-ENSO years
+    enso_yrs = c(1998,2003,2007,2010,2016)
+    enso_yrs = enso_yrs - 1
+    non_enso_yrs = all_yrs[!(all_yrs %in% enso_yrs)]
+    
+    chosen_yrs = all_yrs # change here
+    
+    # NEED to get enough data so that the SE is small even at large DHW thresholds
+    bleaching_and_hw_for_chosen_years = bleach_data2[which(bleach_data2$year_reclassified %in% chosen_yrs),]
+    
+    # remove data where the bleaching survey and hw period are more than X days apart
+    bleaching_and_hw_for_chosen_years$days_apart = NA
+    for (i in 1:length(bleaching_and_hw_for_chosen_years$COUNTRY)) {
+      bleaching_and_hw_for_chosen_years$days_apart[i] = as.POSIXct(paste0(bleaching_and_hw_for_chosen_years$YEAR[i], "-",
+                                                                          bleaching_and_hw_for_chosen_years$MONTH[i], "-",
+                                                                          15), format="%Y-%m-%d", tz="UTC") -
+        as.POSIXct(bleaching_and_hw_for_chosen_years$hw_date[i], format="%Y-%m-%d", tz="UTC") - 42
+      
+    }
+    
+    
+    max(bleaching_and_hw_for_chosen_years$days_apart)
+    
+    # X days chosen based on McClanahan et al. 2019 - UPDATE: scrapped cos not enough data for large DHW thresholds
+    bleaching_and_hw_for_chosen_years = bleaching_and_hw_for_chosen_years[which(bleaching_and_hw_for_chosen_years$days_apart < 120),]
+    length(which(bleaching_and_hw_for_chosen_years$days_apart < 0))
+    bleaching_and_hw_for_chosen_years = bleaching_and_hw_for_chosen_years[which(bleaching_and_hw_for_chosen_years$days_apart > 0),]
+    length(unique(bleaching_and_hw_for_chosen_years$closest_coord_index))
+    
+    # create results df
+    results = data.frame(score = bleaching_and_hw_for_chosen_years$SEVERITY_CODE,
+                         cum_intensity = bleaching_and_hw_for_chosen_years$cum_mhw,
+                         dhw = bleaching_and_hw_for_chosen_years$cum_dhw)
+    
+    # 2 (MODERATE) - 11-50% bleached
+    # 3 (severe ) - > 50% bleached
+    chosen_bleach_thresh = 3
+    results$score[which(results$score < chosen_bleach_thresh)] = 0
+    results$score[which(results$score >= chosen_bleach_thresh)] = 1
+    length(which(results$score == 1))
+    
+    n_all = append(n_all, length(results$score))
+  
+  }
+}
+
+# save results because it takes a long time to run
+setwd("C:/Users/dlcyli/OneDrive/PhD_Code/Linking DHW and MHW/Final ETS DHW vs MHW analysis/Train test split")
+# bt = bleaching thresh
+# da = days apart. Default is 270 days (nothing stated)
+saveRDS(n_all, "dhw_vs_mhw_donner_ETS - cat_cut_12w_severe_da120_split_all_n.Rds")

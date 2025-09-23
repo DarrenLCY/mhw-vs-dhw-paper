@@ -1,3 +1,13 @@
+#' ------------------------------------------------------------------------------
+#' R script to plot Fig. 3 of manuscript
+#' .Rds file can be generated from "DHW vs MHW hughes ETS cat_cut 12w.R" script
+#' 
+#' @author  Darren Li Shing Hiung, University of Tasmania
+#' @date    2025-09-22
+#' @version 1.0
+#' @license MIT
+#' ------------------------------------------------------------------------------
+
 rm(list = ls())
 
 library(heatwaveR)
